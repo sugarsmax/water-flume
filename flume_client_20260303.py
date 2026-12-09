@@ -20,6 +20,7 @@ import json
 import os
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -96,16 +97,15 @@ def decode_user_id(access_token: str) -> int:
         sys.exit(1)
 
 
-def get_token(creds: dict, dry_run: bool = False) -> tuple[str, str]:
-    """
-    Return (access_token, refresh_token).
-    Uses cache if the cached token is still valid; otherwise authenticates fresh.
-    """
-    cache = _load_token_cache()
-    if cache and _token_is_valid(cache.get("access_token", "")):
-        print("[AUTH] Using cached access token.")
-        return cache["access_token"], cache["refresh_token"]
+def _parse_token_response(data: dict) -> tuple[str, str]:
+    token_data = data["data"][0]
+    access_token = token_data["access_token"]
+    refresh_token = token_data["refresh_token"]
+    return access_token, refresh_token
 
+
+def _password_grant(creds: dict, dry_run: bool = False) -> tuple[str, str]:
+    """Obtain access and refresh tokens via resource-owner password grant."""
     url = f"{BASE_URL}/oauth/token"
     body = {
         "grant_type": "password",
@@ -124,22 +124,17 @@ def get_token(creds: dict, dry_run: bool = False) -> tuple[str, str]:
         }, indent=2))
         return ("dry_run_access_token", "dry_run_refresh_token")
 
-    print("[AUTH] Requesting new access token...")
+    print("[AUTH] Requesting new access token (password grant)...")
     resp = requests.post(url, json=body, timeout=15)
     resp.raise_for_status()
-    data = resp.json()
-
-    token_data = data["data"][0]
-    access_token = token_data["access_token"]
-    refresh_token = token_data["refresh_token"]
-
+    access_token, refresh_token = _parse_token_response(resp.json())
     _save_token_cache({"access_token": access_token, "refresh_token": refresh_token})
     print("[AUTH] Token obtained and cached.")
     return access_token, refresh_token
 
 
-def refresh_access_token(creds: dict, refresh_token: str, dry_run: bool = False) -> str:
-    """Exchange a refresh token for a new access token."""
+def refresh_access_token(creds: dict, refresh_token: str, dry_run: bool = False) -> tuple[str, str]:
+    """Exchange a refresh token for a new access token and refresh token pair."""
     url = f"{BASE_URL}/oauth/token"
     body = {
         "grant_type": "refresh_token",
@@ -150,48 +145,104 @@ def refresh_access_token(creds: dict, refresh_token: str, dry_run: bool = False)
 
     if dry_run:
         print("[DRY-RUN] Would POST token refresh to:", url)
-        return "dry_run_access_token"
+        return ("dry_run_access_token", "dry_run_refresh_token")
 
     resp = requests.post(url, json=body, timeout=15)
     resp.raise_for_status()
-    data = resp.json()
-    token_data = data["data"][0]
-    new_access = token_data["access_token"]
-    _save_token_cache({"access_token": new_access, "refresh_token": refresh_token})
+    access_token, new_refresh = _parse_token_response(resp.json())
+    _save_token_cache({"access_token": access_token, "refresh_token": new_refresh})
     print("[AUTH] Token refreshed.")
-    return new_access
+    return access_token, new_refresh
+
+
+def get_token(creds: dict, dry_run: bool = False) -> tuple[str, str]:
+    """
+    Return (access_token, refresh_token).
+    Uses cache if valid; else refresh_token grant; else password grant.
+    """
+    cache = _load_token_cache()
+    if cache and _token_is_valid(cache.get("access_token", "")):
+        print("[AUTH] Using cached access token.")
+        return cache["access_token"], cache.get("refresh_token", "")
+
+    cached_refresh = (cache or {}).get("refresh_token", "")
+    if cached_refresh:
+        if dry_run:
+            print("[DRY-RUN] Cached access token expired; would refresh.")
+            return refresh_access_token(creds, cached_refresh, dry_run=True)
+        print("[AUTH] Cached access token expired; refreshing...")
+        try:
+            return refresh_access_token(creds, cached_refresh, dry_run=False)
+        except requests.HTTPError:
+            print("[AUTH] Refresh failed; falling back to password grant.")
+
+    return _password_grant(creds, dry_run=dry_run)
+
+
+@dataclass
+class AuthContext:
+    """Holds tokens for API calls; can refresh on 401 without re-reading the cache file."""
+
+    creds: dict
+    access_token: str
+    refresh_token: str
+    dry_run: bool = False
+
+    def refresh_tokens(self) -> None:
+        if self.dry_run:
+            return
+        if self.refresh_token:
+            try:
+                self.access_token, self.refresh_token = refresh_access_token(
+                    self.creds, self.refresh_token, dry_run=False,
+                )
+                return
+            except requests.HTTPError:
+                print("[AUTH] Refresh failed; falling back to password grant.")
+        self.access_token, self.refresh_token = _password_grant(self.creds, dry_run=False)
+
+
+def authorized_request(ctx: AuthContext, method: str, url: str, **kwargs) -> requests.Response:
+    """Issue an API request; on 401, refresh tokens once and retry."""
+    timeout = kwargs.pop("timeout", 15)
+    headers = dict(kwargs.pop("headers", {}))
+    headers["Authorization"] = f"Bearer {ctx.access_token}"
+    resp = requests.request(method, url, headers=headers, timeout=timeout, **kwargs)
+    if resp.status_code == 401 and not ctx.dry_run:
+        print("[AUTH] Access token rejected (401); refreshing...")
+        ctx.refresh_tokens()
+        headers["Authorization"] = f"Bearer {ctx.access_token}"
+        resp = requests.request(method, url, headers=headers, timeout=timeout, **kwargs)
+    resp.raise_for_status()
+    return resp
 
 
 # ---------------------------------------------------------------------------
 # Device discovery
 # ---------------------------------------------------------------------------
 
-def get_devices(user_id: int, access_token: str, dry_run: bool = False) -> list[dict]:
+def get_devices(user_id: int, auth: AuthContext) -> list[dict]:
     """Return all devices registered to the user."""
     url = f"{BASE_URL}/users/{user_id}/devices"
-    headers = {"Authorization": f"Bearer {access_token}"}
 
-    if dry_run:
+    if auth.dry_run:
         print("[DRY-RUN] Would GET:", url)
         return [{"id": "dry_run_device_id", "type": 2, "location_name": "Dry Run Home"}]
 
-    resp = requests.get(url, headers=headers, timeout=15)
-    resp.raise_for_status()
+    resp = authorized_request(auth, "GET", url)
     data = resp.json()
     devices = data.get("data", [])
     print(f"[DEVICES] Found {len(devices)} device(s).")
     return devices
 
 
-def get_primary_location(user_id: int, access_token: str, dry_run: bool = False) -> str:
+def get_primary_location(user_id: int, auth: AuthContext) -> str:
     """Return the name of the primary location, or 'Unknown' if unavailable."""
-    if dry_run:
+    if auth.dry_run:
         return "Dry Run Home"
     url = f"{BASE_URL}/users/{user_id}/locations"
-    headers = {"Authorization": f"Bearer {access_token}"}
     try:
-        resp = requests.get(url, headers=headers, timeout=15)
-        resp.raise_for_status()
+        resp = authorized_request(auth, "GET", url)
         locations = resp.json().get("data", [])
         primary = next((loc for loc in locations if loc.get("primary_location")), None)
         if primary:
@@ -222,16 +273,14 @@ def pick_meter(devices: list[dict]) -> dict:
 def query_usage(
     user_id: int,
     device_id: str,
-    access_token: str,
+    auth: AuthContext,
     since: datetime,
     until: datetime,
     bucket: str = "DAY",
     units: str = "LITERS",
-    dry_run: bool = False,
 ) -> list[dict]:
     """POST a water usage query and return the result rows."""
     url = f"{BASE_URL}/users/{user_id}/devices/{device_id}/query"
-    headers = {"Authorization": f"Bearer {access_token}"}
     request_id = "daily_usage"
 
     body = {
@@ -247,15 +296,14 @@ def query_usage(
         ]
     }
 
-    if dry_run:
+    if auth.dry_run:
         print("[DRY-RUN] Would POST to:", url)
         print("[DRY-RUN] Query body:", json.dumps(body, indent=2))
         return [
             {"datetime": since.strftime("%Y-%m-%d %H:%M:%S"), "value": 42.0},
         ]
 
-    resp = requests.post(url, headers=headers, json=body, timeout=15)
-    resp.raise_for_status()
+    resp = authorized_request(auth, "POST", url, json=body)
     data = resp.json()
     rows = data["data"][0].get(request_id, [])
     return rows
@@ -346,15 +394,13 @@ def print_usage_table(rows: list[dict], units: str) -> None:
 def fetch_monthly_year(
     user_id: int,
     device_id: str,
-    access_token: str,
+    auth: AuthContext,
     year: int,
-    dry_run: bool = False,
 ) -> list[dict]:
     """Fetch monthly totals (LITERS) for a full calendar year."""
     since = datetime(year, 1, 1, 0, 0, 0)
     until = datetime(year + 1, 1, 1, 0, 0, 0)
     url = f"{BASE_URL}/users/{user_id}/devices/{device_id}/query"
-    headers = {"Authorization": f"Bearer {access_token}"}
     request_id = f"monthly_{year}"
 
     body = {
@@ -370,12 +416,11 @@ def fetch_monthly_year(
         ]
     }
 
-    if dry_run:
+    if auth.dry_run:
         print(f"[DRY-RUN] Would POST monthly query for {year}")
         return [{"datetime": f"{year}-01-01 00:00:00", "value": 100.0}]
 
-    resp = requests.post(url, headers=headers, json=body, timeout=15)
-    resp.raise_for_status()
+    resp = authorized_request(auth, "POST", url, json=body)
     data = resp.json()
     return data["data"][0].get(request_id, [])
 
@@ -473,7 +518,7 @@ def save_monthly_csv(rows_by_year: dict[int, list[dict]], device_id: str, dry_ru
     return len(new_rows)
 
 
-def run_monthly(user_id: int, device_id: str, access_token: str, dry_run: bool = False) -> None:
+def run_monthly(user_id: int, device_id: str, auth: AuthContext) -> None:
     """Fetch all available monthly data from install year through current year."""
     current_year = datetime.now().year
     # Flume launched ~2018; cap backfill at 3 years to avoid hammering the API
@@ -482,14 +527,14 @@ def run_monthly(user_id: int, device_id: str, access_token: str, dry_run: bool =
 
     for year in range(start_year, current_year + 1):
         print(f"[MONTHLY] Fetching {year}...")
-        rows = fetch_monthly_year(user_id, device_id, access_token, year, dry_run=dry_run)
+        rows = fetch_monthly_year(user_id, device_id, auth, year)
         non_zero = [r for r in rows if r.get("value", 0) > 0]
         print(f"[MONTHLY] {year}: {len(non_zero)} month(s) with data")
         if non_zero:
             rows_by_year[year] = non_zero
 
     if rows_by_year:
-        save_monthly_csv(rows_by_year, device_id, dry_run=dry_run)
+        save_monthly_csv(rows_by_year, device_id, dry_run=auth.dry_run)
     else:
         print("[MONTHLY] No data returned for any year.")
 
@@ -727,22 +772,28 @@ def main() -> None:
     creds = load_credentials()
 
     access_token, refresh_token = get_token(creds, dry_run=args.dry_run)
+    auth = AuthContext(
+        creds=creds,
+        access_token=access_token,
+        refresh_token=refresh_token,
+        dry_run=args.dry_run,
+    )
 
     if not args.dry_run:
-        user_id = decode_user_id(access_token)
+        user_id = decode_user_id(auth.access_token)
     else:
         user_id = 0
 
     print(f"[INFO] User ID: {user_id}")
 
-    devices = get_devices(user_id, access_token, dry_run=args.dry_run)
+    devices = get_devices(user_id, auth)
     meter = pick_meter(devices)
     device_id = meter["id"]
-    location = get_primary_location(user_id, access_token, dry_run=args.dry_run)
+    location = get_primary_location(user_id, auth)
     print(f"[INFO] Using meter: {device_id}  ({location})")
 
     if args.monthly:
-        run_monthly(user_id, device_id, access_token, dry_run=args.dry_run)
+        run_monthly(user_id, device_id, auth)
         generate_html(location=location, dry_run=args.dry_run)
         return
 
@@ -753,11 +804,10 @@ def main() -> None:
     rows = query_usage(
         user_id=user_id,
         device_id=device_id,
-        access_token=access_token,
+        auth=auth,
         since=since,
         until=until,
         units=args.units,
-        dry_run=args.dry_run,
     )
 
     if not rows:
