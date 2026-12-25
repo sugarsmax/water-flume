@@ -33,6 +33,9 @@ jobs:
         run: |
           mkdir -p _site
           cp index.html .nojekyll _site/
+          if [ -f appliances.html ]; then
+            cp appliances.html _site/
+          fi
           if [ -f water_usage_monthly.csv ]; then
             cp water_usage_monthly.csv _site/
           fi

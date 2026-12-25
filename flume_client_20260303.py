@@ -5,6 +5,8 @@ Flume Water API client.
 Usage:
     python flume_client_20260303.py [--dry-run] [--days N] [--units UNIT] [--no-save]
     python flume_client_20260303.py --monthly [--dry-run] [--no-save]
+    python flume_client_20260303.py --appliances [--appliance-days N] [--dry-run]
+    python flume_client_20260303.py --build-html
 
 Options:
     --dry-run       Print requests without calling the API.
@@ -35,8 +37,76 @@ CSV_FILE = Path(__file__).parent / "water_usage.csv"
 CSV_COLUMNS = ["date", "value_liters", "value_gallons", "device_id", "fetched_at"]
 MONTHLY_CSV_FILE = Path(__file__).parent / "water_usage_monthly.csv"
 MONTHLY_CSV_COLUMNS = ["year", "month", "month_name", "value_liters", "value_gallons", "device_id", "fetched_at"]
+APPLIANCE_CSV_FILE = Path(__file__).parent / "water_usage_appliances.csv"
 LITERS_TO_GALLONS = 0.264172
 MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+# Leaf appliance types (no INDOOR/OUTDOOR aggregates). See Flume "Querying By Appliance".
+APPLIANCE_API_TYPES = [
+    "ALL",
+    "TOILET",
+    "SHOWER",
+    "CLOTHES_WASHER",
+    "DISH_WASHER",
+    "FAUCET",
+    "TUB",
+    "IRRIGATION",
+    "SPRINKLER",
+    "HOSE",
+    "DRIP",
+    "SOAKER_HOSE",
+    "POOL",
+    "LEAK",
+    "FLAPPER_LEAK",
+    "HUMIDIFIER",
+    "SOFTENER",
+    "REVERSE_OSMOSIS",
+]
+APPLIANCE_CHART_TYPES = [t for t in APPLIANCE_API_TYPES if t != "ALL"]
+APPLIANCE_LABELS = {
+    "TOILET": "Toilet",
+    "SHOWER": "Shower",
+    "CLOTHES_WASHER": "Clothes washer",
+    "DISH_WASHER": "Dishwasher",
+    "FAUCET": "Faucet",
+    "TUB": "Tub",
+    "IRRIGATION": "Irrigation",
+    "SPRINKLER": "Sprinkler",
+    "HOSE": "Hose",
+    "DRIP": "Drip",
+    "SOAKER_HOSE": "Soaker hose",
+    "POOL": "Pool",
+    "LEAK": "Leak",
+    "FLAPPER_LEAK": "Flapper leak",
+    "HUMIDIFIER": "Humidifier",
+    "SOFTENER": "Softener",
+    "REVERSE_OSMOSIS": "Reverse osmosis",
+}
+# Dataset-long palette; fixed per appliance so stack colors stay recognizable.
+APPLIANCE_COLORS = {
+    "TOILET": "#0695D6",
+    "SHOWER": "#0570A0",
+    "CLOTHES_WASHER": "#5F60FF",
+    "DISH_WASHER": "#FFC21A",
+    "FAUCET": "#8DDAFC",
+    "TUB": "#D74E26",
+    "IRRIGATION": "#87BC40",
+    "SPRINKLER": "#658D30",
+    "HOSE": "#2BC275",
+    "DRIP": "#CFE5B2",
+    "SOAKER_HOSE": "#0570A0",
+    "POOL": "#0695D6",
+    "LEAK": "#D74E26",
+    "FLAPPER_LEAK": "#658D30",
+    "HUMIDIFIER": "#8DDAFC",
+    "SOFTENER": "#2BC275",
+    "REVERSE_OSMOSIS": "#666666",
+}
+APPLIANCE_UNCLASSIFIED_COLOR = "#CCCCCC"
+APPLIANCE_CSV_COLUMNS = (
+    ["date", "device_id", "fetched_at", "total_liters", "total_gallons"]
+    + [f"{t.lower()}_liters" for t in APPLIANCE_CHART_TYPES]
+)
 
 
 # ---------------------------------------------------------------------------
@@ -217,6 +287,50 @@ def authorized_request(ctx: AuthContext, method: str, url: str, **kwargs) -> req
     return resp
 
 
+def query_usage_by_appliance(
+    user_id: int,
+    device_id: str,
+    auth: AuthContext,
+    since: datetime,
+    until: datetime,
+    bucket: str = "DAY",
+    units: str = "LITERS",
+) -> list[dict]:
+    """POST a water query with appliance disaggregation (types per day)."""
+    url = f"{BASE_URL}/users/{user_id}/devices/{device_id}/query"
+    request_id = "daily_appliances"
+
+    body = {
+        "queries": [
+            {
+                "request_id": request_id,
+                "since_datetime": since.strftime("%Y-%m-%d %H:%M:%S"),
+                "until_datetime": until.strftime("%Y-%m-%d %H:%M:%S"),
+                "bucket": bucket,
+                "units": units,
+                "sort_direction": "ASC",
+                "types": APPLIANCE_API_TYPES,
+            }
+        ]
+    }
+
+    if auth.dry_run:
+        print("[DRY-RUN] Would POST appliance query to:", url)
+        print("[DRY-RUN] Query body:", json.dumps(body, indent=2))
+        return [
+            {
+                "datetime": since.strftime("%Y-%m-%d %H:%M:%S"),
+                "value": 100.0,
+                "types": {"TOILET": 20.0, "SHOWER": 30.0, "CLOTHES_WASHER": 10.0},
+            },
+        ]
+
+    resp = authorized_request(auth, "POST", url, json=body)
+    data = resp.json()
+    rows = data["data"][0].get(request_id, [])
+    return rows
+
+
 # ---------------------------------------------------------------------------
 # Device discovery
 # ---------------------------------------------------------------------------
@@ -367,6 +481,67 @@ def save_to_csv(rows: list[dict], device_id: str, dry_run: bool = False) -> int:
     print(f"[CSV] Wrote {len(new_rows)} new row(s) to {CSV_FILE.name} "
           f"(skipped {len(rows) - len(new_rows)} duplicate(s)).")
     return len(new_rows)
+
+
+def _appliance_row_to_csv_dict(row: dict, device_id: str, fetched_at: str) -> dict:
+    raw_dt = row.get("datetime", "")
+    date = raw_dt[:10] if raw_dt else ""
+    types = row.get("types") or {}
+    total_liters = round(float(row.get("value", 0.0) or 0.0), 4)
+    out: dict = {
+        "date": date,
+        "device_id": str(device_id),
+        "fetched_at": fetched_at,
+        "total_liters": total_liters,
+        "total_gallons": round(total_liters * LITERS_TO_GALLONS, 4),
+    }
+    for api_type in APPLIANCE_CHART_TYPES:
+        liters = round(float(types.get(api_type, 0.0) or 0.0), 4)
+        out[f"{api_type.lower()}_liters"] = liters
+    return out
+
+
+def save_appliances_csv(rows: list[dict], device_id: str, dry_run: bool = False) -> int:
+    """
+    Upsert daily appliance rows by date for this device.
+    Re-fetched dates overwrite prior values (Flume can revise disaggregation).
+    """
+    fetched_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    incoming: dict[str, dict] = {}
+    for row in rows:
+        csv_row = _appliance_row_to_csv_dict(row, device_id, fetched_at)
+        if csv_row["date"]:
+            incoming[csv_row["date"]] = csv_row
+
+    if not incoming:
+        print("[APPLIANCE CSV] No rows to write.")
+        return 0
+
+    existing_by_date: dict[str, dict] = {}
+    if APPLIANCE_CSV_FILE.exists():
+        with APPLIANCE_CSV_FILE.open(newline="") as f:
+            for stored in csv.DictReader(f):
+                if stored.get("device_id") == str(device_id) and stored.get("date"):
+                    existing_by_date[stored["date"]] = stored
+
+    updated = sum(1 for d in incoming if d in existing_by_date)
+    existing_by_date.update(incoming)
+    all_rows = [existing_by_date[d] for d in sorted(existing_by_date)]
+
+    if dry_run:
+        print(f"[DRY-RUN] Would upsert {len(incoming)} day(s) to {APPLIANCE_CSV_FILE.name} "
+              f"({updated} updated).")
+        return len(incoming)
+
+    with APPLIANCE_CSV_FILE.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=APPLIANCE_CSV_COLUMNS)
+        writer.writeheader()
+        writer.writerows(all_rows)
+
+    added = len(incoming) - updated
+    print(f"[APPLIANCE CSV] Wrote {len(incoming)} day(s) to {APPLIANCE_CSV_FILE.name} "
+          f"({added} new, {updated} updated).")
+    return len(incoming)
 
 
 # ---------------------------------------------------------------------------
@@ -539,11 +714,51 @@ def run_monthly(user_id: int, device_id: str, auth: AuthContext) -> None:
         print("[MONTHLY] No data returned for any year.")
 
 
+def run_appliances(
+    user_id: int,
+    device_id: str,
+    auth: AuthContext,
+    days: int,
+    units: str = "LITERS",
+) -> None:
+    """Fetch daily appliance breakdown for the past N days (through start of today)."""
+    until = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    since = until - timedelta(days=days)
+    print(f"[APPLIANCE] Fetching daily breakdown {since.date()} to {until.date()}...")
+    rows = query_usage_by_appliance(
+        user_id=user_id,
+        device_id=device_id,
+        auth=auth,
+        since=since,
+        until=until,
+        units=units,
+    )
+    if not rows:
+        print("[APPLIANCE] No data returned for this period.")
+        return
+    has_types = any(row.get("types") for row in rows)
+    if not has_types:
+        print("[APPLIANCE] API returned totals only (no 'types' field). "
+              "Appliance breakdown may not be enabled for this installation.")
+    save_appliances_csv(rows, device_id, dry_run=auth.dry_run)
+
+
 # ---------------------------------------------------------------------------
 # HTML chart generation
 # ---------------------------------------------------------------------------
 
 HTML_FILE = Path(__file__).parent / "index.html"
+APPLIANCES_HTML_FILE = Path(__file__).parent / "appliances.html"
+
+_NAV_CSS = """
+    nav.site-nav { display: flex; gap: 0.75rem; justify-content: center; margin-bottom: 1.25rem; }
+    nav.site-nav a {
+      font-size: 0.8rem; color: #888; text-decoration: none; padding: 0.35rem 0.75rem;
+      border-radius: 999px; border: 1px solid #333;
+    }
+    nav.site-nav a:hover { color: #ccc; border-color: #555; }
+    nav.site-nav a.active { background: #252836; color: #fff; border-color: #444; }
+"""
 
 
 def _read_monthly_csv_as_json() -> str:
@@ -606,6 +821,7 @@ def generate_html(location: str = "Home", dry_run: bool = False) -> None:
     .legend-dot {{ width: 10px; height: 10px; border-radius: 50%; }}
     footer {{ margin-top: 2rem; font-size: 0.75rem; color: #555; text-align: center; }}
     #status {{ font-size: 0.8rem; color: #666; margin-bottom: 1rem; }}
+{_NAV_CSS}
   </style>
 </head>
 <body>
@@ -613,6 +829,10 @@ def generate_html(location: str = "Home", dry_run: bool = False) -> None:
     <h1>Home Water Usage</h1>
     <p>{location} &mdash; Monthly totals by year</p>
   </header>
+  <nav class="site-nav" aria-label="Site">
+    <a href="index.html" class="active">Monthly</a>
+    <a href="appliances.html">By appliance</a>
+  </nav>
   <div class="controls">
     <button class="toggle-btn active" id="btn-gallons" onclick="setUnit('gallons')">Gallons</button>
     <button class="toggle-btn" id="btn-liters" onclick="setUnit('liters')">Liters</button>
@@ -739,6 +959,304 @@ def generate_html(location: str = "Home", dry_run: bool = False) -> None:
     print(f"[HTML] index.html generated with {len(json.loads(data_json))} embedded rows.")
 
 
+def _read_appliance_csv_as_json() -> str:
+    if not APPLIANCE_CSV_FILE.exists():
+        return "[]"
+    rows: list[dict] = []
+    with APPLIANCE_CSV_FILE.open(newline="") as f:
+        for row in csv.DictReader(f):
+            item = {
+                "date": row["date"],
+                "total_liters": float(row["total_liters"]),
+                "total_gallons": float(row["total_gallons"]),
+            }
+            for api_type in APPLIANCE_CHART_TYPES:
+                key = api_type.lower()
+                item[key] = float(row.get(f"{key}_liters", 0) or 0)
+            rows.append(item)
+    return json.dumps(rows)
+
+
+def generate_appliances_html(location: str = "Home", dry_run: bool = False) -> None:
+    """Write appliances.html with daily stacked appliance chart."""
+    data_json = _read_appliance_csv_as_json()
+    labels_json = json.dumps({k.lower(): v for k, v in APPLIANCE_LABELS.items()})
+    order_json = json.dumps([t.lower() for t in APPLIANCE_CHART_TYPES])
+    type_colors_json = json.dumps(
+        {api_type.lower(): hex_color for api_type, hex_color in APPLIANCE_COLORS.items()}
+    )
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Water by appliance — {location}</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <style>
+    *, *::before, *::after {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f1117;
+      color: #e0e0e0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 2rem 1rem;
+    }}
+    header {{ text-align: center; margin-bottom: 2rem; }}
+    header h1 {{ font-size: 1.5rem; font-weight: 600; color: #ffffff; letter-spacing: -0.02em; }}
+    header p {{ font-size: 0.85rem; color: #888; margin-top: 0.35rem; }}
+    .controls {{ display: flex; gap: 0.5rem; margin-bottom: 1rem; flex-wrap: wrap; justify-content: center; }}
+    .toggle-btn {{
+      padding: 0.4rem 1rem; border-radius: 999px; border: 1px solid #333;
+      background: #1a1d27; color: #aaa; font-size: 0.8rem; cursor: pointer; transition: all 0.15s;
+    }}
+    .toggle-btn.active {{ background: #1A6BFF; border-color: #1A6BFF; color: #fff; }}
+    .chart-wrap {{
+      width: 100%; max-width: 960px; background: #1a1d27;
+      border-radius: 12px; padding: 1.5rem; border: 1px solid #252836;
+    }}
+    canvas {{ width: 100% !important; }}
+    .legend {{ display: flex; gap: 1rem; justify-content: center; margin-top: 1.25rem; flex-wrap: wrap; }}
+    .legend-hint {{ font-size: 0.7rem; color: #555; text-align: center; margin-top: 0.65rem; }}
+    .legend-item {{
+      display: flex; align-items: center; gap: 0.4rem; font-size: 0.75rem; color: #bbb;
+      cursor: pointer; user-select: none; border-radius: 6px; padding: 0.2rem 0.35rem;
+      transition: color 0.15s, opacity 0.15s;
+      border: none; background: transparent; font: inherit;
+    }}
+    .legend-item:hover {{ color: #e0e0e0; background: #252836; }}
+    .legend-item.hidden {{ opacity: 0.5; }}
+    .legend-item.hidden .legend-label {{ text-decoration: line-through; color: #666; }}
+    .legend-item.hidden .legend-dot {{ opacity: 0.35; }}
+    .legend-dot {{ width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }}
+    footer {{ margin-top: 2rem; font-size: 0.75rem; color: #555; text-align: center; max-width: 36rem; line-height: 1.45; }}
+    #status {{ font-size: 0.8rem; color: #666; margin-bottom: 1rem; text-align: center; }}
+{_NAV_CSS}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Water by appliance</h1>
+    <p>{location} &mdash; daily stacked use (Flume disaggregation)</p>
+  </header>
+  <nav class="site-nav" aria-label="Site">
+    <a href="index.html">Monthly</a>
+    <a href="appliances.html" class="active">By appliance</a>
+  </nav>
+  <div class="controls">
+    <button class="toggle-btn active" id="btn-gallons" onclick="setUnit('gallons')">Gallons</button>
+    <button class="toggle-btn" id="btn-liters" onclick="setUnit('liters')">Liters</button>
+    <button class="toggle-btn active" id="btn-90" onclick="setWindow(90)">90 days</button>
+    <button class="toggle-btn" id="btn-30" onclick="setWindow(30)">30 days</button>
+  </div>
+  <p id="status"></p>
+  <div class="chart-wrap">
+    <canvas id="chart" height="400"></canvas>
+    <div class="legend" id="legend"></div>
+    <p class="legend-hint" id="legend-hint">Click a category to show or hide it on the chart.</p>
+  </div>
+  <footer>Data source: Flume Water API &mdash; generated {generated_at}.
+    Appliance splits may lag by a day and do not always sum to the daily total.</footer>
+
+  <script>
+    const RAW_DATA = {data_json};
+    const TYPE_ORDER = {order_json};
+    const TYPE_LABELS = {labels_json};
+    const TYPE_COLORS = {type_colors_json};
+    const UNCLASSIFIED_COLOR = "{APPLIANCE_UNCLASSIFIED_COLOR}";
+    const LITERS_TO_GALLONS = 0.264172;
+
+    function colorForType(t) {{
+      return TYPE_COLORS[t] || "#666666";
+    }}
+
+    let chartInstance = null;
+    let currentUnit = "gallons";
+    let windowDays = 90;
+    const hiddenDatasetLabels = new Set();
+
+    const sorted = [...RAW_DATA].sort((a, b) => a.date.localeCompare(b.date));
+
+    function sliceWindow() {{
+      if (sorted.length <= windowDays) return sorted;
+      return sorted.slice(sorted.length - windowDays);
+    }}
+
+    function setUnit(unit) {{
+      currentUnit = unit;
+      document.getElementById("btn-gallons").classList.toggle("active", unit === "gallons");
+      document.getElementById("btn-liters").classList.toggle("active", unit === "liters");
+      renderChart();
+    }}
+
+    function setWindow(days) {{
+      windowDays = days;
+      document.getElementById("btn-90").classList.toggle("active", days === 90);
+      document.getElementById("btn-30").classList.toggle("active", days === 30);
+      renderChart();
+    }}
+
+    function activeTypes(rows) {{
+      const totals = {{}};
+      TYPE_ORDER.forEach(t => {{ totals[t] = 0; }});
+      rows.forEach(row => {{
+        TYPE_ORDER.forEach(t => {{
+          totals[t] += row[t] || 0;
+        }});
+      }});
+      const used = TYPE_ORDER.filter(t => totals[t] > 0.01);
+      return used.length ? used : TYPE_ORDER.slice(0, 4);
+    }}
+
+    function renderChart() {{
+      const rows = sliceWindow();
+      const unit = currentUnit;
+      const unitLabel = unit === "gallons" ? "gal" : "L";
+      const types = activeTypes(rows);
+      const labels = rows.map(r => r.date.slice(5));
+
+      document.getElementById("status").textContent =
+        rows.length
+          ? `${{rows.length}} day(s) — ${{rows[0].date}} through ${{rows[rows.length - 1].date}}`
+          : "No appliance data yet. Run flume_client with --appliances.";
+
+      const datasets = types.map(t => {{
+        const color = colorForType(t);
+        return {{
+          label: TYPE_LABELS[t] || t,
+          data: rows.map(r => {{
+            const liters = r[t] || 0;
+            return unit === "gallons" ? liters * LITERS_TO_GALLONS : liters;
+          }}),
+          backgroundColor: color,
+          stack: "usage",
+        }};
+      }});
+
+      // Unclassified remainder (total minus sum of reported appliances)
+      datasets.push({{
+        label: "Unclassified",
+        data: rows.map(r => {{
+          const sumAppliances = types.reduce((s, t) => s + (r[t] || 0), 0);
+          const totalLiters = Math.max(0, (r.total_liters || 0) - sumAppliances);
+          return unit === "gallons" ? totalLiters * LITERS_TO_GALLONS : totalLiters;
+        }}),
+        backgroundColor: UNCLASSIFIED_COLOR,
+        stack: "usage",
+      }});
+
+      datasets.forEach(ds => {{
+        if (hiddenDatasetLabels.has(ds.label)) ds.hidden = true;
+      }});
+
+      if (chartInstance) {{
+        chartInstance.data.labels = labels;
+        chartInstance.data.datasets = datasets;
+        chartInstance.options.scales.y.title.text = unit === "gallons" ? "Gallons" : "Liters";
+        chartInstance.update();
+        buildLegend();
+        return;
+      }}
+
+      const ctx = document.getElementById("chart").getContext("2d");
+      chartInstance = new Chart(ctx, {{
+        type: "bar",
+        data: {{ labels, datasets }},
+        options: {{
+          responsive: true,
+          interaction: {{ mode: "index", intersect: false }},
+          plugins: {{
+            legend: {{ display: false }},
+            tooltip: {{
+              backgroundColor: "#1e2130", borderColor: "#333", borderWidth: 1,
+              titleColor: "#eee", bodyColor: "#ccc",
+              filter: item => item.parsed.y > 0.05,
+              callbacks: {{
+                label: ctx =>
+                  ` ${{ctx.dataset.label}}: ${{ctx.parsed.y.toLocaleString(undefined, {{maximumFractionDigits: 1}})}} ${{unitLabel}}`,
+              }},
+            }},
+          }},
+          scales: {{
+            x: {{
+              stacked: true,
+              grid: {{ color: "#252836" }},
+              ticks: {{ color: "#888", maxRotation: 0, autoSkip: true, maxTicksLimit: 20 }},
+            }},
+            y: {{
+              stacked: true,
+              beginAtZero: true,
+              grid: {{ color: "#252836" }},
+              ticks: {{ color: "#888", callback: v => v.toLocaleString() }},
+              title: {{
+                display: true,
+                text: unit === "gallons" ? "Gallons" : "Liters",
+                color: "#666",
+                font: {{ size: 11 }},
+              }},
+            }},
+          }},
+        }},
+      }});
+      buildLegend();
+    }}
+
+    function toggleDataset(index) {{
+      if (!chartInstance) return;
+      const visible = chartInstance.isDatasetVisible(index);
+      chartInstance.setDatasetVisibility(index, !visible);
+      const label = chartInstance.data.datasets[index].label;
+      if (visible) hiddenDatasetLabels.add(label);
+      else hiddenDatasetLabels.delete(label);
+      chartInstance.update();
+      buildLegend();
+    }}
+
+    function buildLegend() {{
+      const legendEl = document.getElementById("legend");
+      legendEl.innerHTML = "";
+      if (!chartInstance) return;
+      chartInstance.data.datasets.forEach((ds, index) => {{
+        if (!ds.data.some(v => v > 0.05)) return;
+        const hidden = !chartInstance.isDatasetVisible(index);
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "legend-item" + (hidden ? " hidden" : "");
+        item.setAttribute("aria-pressed", hidden ? "false" : "true");
+        item.setAttribute("aria-label", (hidden ? "Show " : "Hide ") + ds.label);
+
+        const dot = document.createElement("span");
+        dot.className = "legend-dot";
+        dot.style.background = ds.backgroundColor;
+
+        const text = document.createElement("span");
+        text.className = "legend-label";
+        text.textContent = ds.label;
+
+        item.appendChild(dot);
+        item.appendChild(text);
+        item.addEventListener("click", () => toggleDataset(index));
+        legendEl.appendChild(item);
+      }});
+    }}
+
+    renderChart();
+  </script>
+</body>
+</html>"""
+
+    if dry_run:
+        print(f"[DRY-RUN] Would write appliances.html with {len(json.loads(data_json))} embedded rows.")
+        return
+
+    APPLIANCES_HTML_FILE.write_text(html, encoding="utf-8")
+    print(f"[HTML] appliances.html generated with {len(json.loads(data_json))} embedded rows.")
+
+
 # ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
@@ -755,7 +1273,22 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--no-save", action="store_true", help="Skip writing results to CSV.")
     parser.add_argument("--monthly", action="store_true", help="Fetch monthly totals for all available years.")
-    parser.add_argument("--build-html", action="store_true", help="Regenerate index.html from existing CSV without hitting the API.")
+    parser.add_argument(
+        "--appliances",
+        action="store_true",
+        help="Fetch daily appliance breakdown and regenerate appliances.html.",
+    )
+    parser.add_argument(
+        "--appliance-days",
+        type=int,
+        default=90,
+        help="Days of appliance history to fetch with --appliances (default: 90).",
+    )
+    parser.add_argument(
+        "--build-html",
+        action="store_true",
+        help="Regenerate index.html and appliances.html from CSVs without hitting the API.",
+    )
     return parser.parse_args()
 
 
@@ -767,6 +1300,7 @@ def main() -> None:
 
     if args.build_html:
         generate_html(dry_run=args.dry_run)
+        generate_appliances_html(dry_run=args.dry_run)
         return
 
     creds = load_credentials()
@@ -795,6 +1329,13 @@ def main() -> None:
     if args.monthly:
         run_monthly(user_id, device_id, auth)
         generate_html(location=location, dry_run=args.dry_run)
+        return
+
+    if args.appliances:
+        run_appliances(
+            user_id, device_id, auth, days=args.appliance_days, units=args.units,
+        )
+        generate_appliances_html(location=location, dry_run=args.dry_run)
         return
 
     until = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)

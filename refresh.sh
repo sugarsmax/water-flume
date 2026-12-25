@@ -28,6 +28,9 @@ fi
 # Fetch monthly data and regenerate index.html
 "$PYTHON" "$SCRIPT_DIR/flume_client_20260303.py" --monthly 2>&1 | tee -a "$LOG"
 
+# Daily appliance breakdown (re-fetches window so Flume can revise past days)
+"$PYTHON" "$SCRIPT_DIR/flume_client_20260303.py" --appliances --appliance-days 90 2>&1 | tee -a "$LOG"
+
 # Also append today's daily data
 "$PYTHON" "$SCRIPT_DIR/flume_client_20260303.py" 2>&1 | tee -a "$LOG"
 
@@ -37,7 +40,7 @@ cd "$SCRIPT_DIR"
 if git diff --quiet && git diff --staged --quiet; then
   log "Nothing changed — skipping commit."
 else
-  git add water_usage.csv water_usage_monthly.csv index.html
+  git add water_usage.csv water_usage_monthly.csv water_usage_appliances.csv index.html appliances.html
   git commit -m "Auto-update: $(date -u '+%Y-%m-%d')"
   git push
   log "Pushed to GitHub."
